@@ -1,0 +1,10 @@
+[package]
+name = "mediadownloader-engine"
+version.workspace = true
+edition.workspace = true
+description = "Download and encoding pipeline engine for MediaDownloader"
+
+[dependencies]
+mediadownloader-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
