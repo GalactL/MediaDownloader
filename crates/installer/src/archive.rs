@@ -128,6 +128,7 @@ pub fn extract_from_zip(
             })?;
         let raw_name = entry.name().to_string();
         let is_dir = entry.is_dir();
+        let is_symlink = entry.is_symlink();
 
         // Directory entries may end with `/` (e.g. `ffmpeg-7.0/`).
         let trimmed = raw_name.trim_end_matches(['/', '\\']);
@@ -136,7 +137,7 @@ pub fn extract_from_zip(
         }
         let validated = validate_archive_entry_path(trimmed)?;
 
-        if is_dir {
+        if is_dir || is_symlink {
             continue;
         }
 

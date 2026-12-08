@@ -27,11 +27,13 @@ pub use browser::{
     DEFAULT_XPI_FILENAME,
 };
 pub use catalog::{
-    parse_sha256_checksum, release_spec, ArchiveFormat, ManagedTool, Platform, ToolReleaseSpec,
+    parse_sha256_checksum, release_spec, ArchiveFormat, ChecksumSource, ManagedTool, Platform,
+    ToolReleaseSpec,
 };
 pub use error::InstallError;
 pub use fetcher::{
-    compute_bytes_sha256, compute_file_sha256, validate_https_url, HttpFetcher, UreqHttpFetcher,
+    compute_bytes_sha256, compute_file_sha256, resolve_redirect_location, validate_https_url,
+    HttpFetcher, UreqHttpFetcher,
 };
 
 /// Options configuring the `install` workflow.
@@ -65,14 +67,13 @@ impl InstallOptions {
             source,
         })?;
         let exe_dir = current_exe.parent().map(PathBuf::from);
-        let project_dir = std::env::current_dir().ok();
         let app_data_bin_dir = default_app_data_bin_dir().ok_or(InstallError::MissingAppDataDir)?;
         let token_path = default_token_path().map_err(|source| InstallError::Token { source })?;
         let platform = Platform::current()?;
 
         let lookup_context = ToolLookupContext {
             exe_dir,
-            project_dir,
+            project_dir: None,
             app_data_bin_dir: Some(app_data_bin_dir.clone()),
         };
 
@@ -245,10 +246,36 @@ pub fn download_verify_and_install_tool(
     dest_bin_dir: &Path,
     fetcher: &dyn HttpFetcher,
 ) -> Result<PathBuf, InstallError> {
-    validate_https_url(spec.checksum_url)?;
     validate_https_url(spec.download_url)?;
 
-    let checksum_doc = fetcher.get_text(spec.checksum_url)?;
+    let (resolved_download_url, resolved_checksum_url) = match spec.checksum_source {
+        ChecksumSource::StaticUrl(checksum_url) => {
+            validate_https_url(checksum_url)?;
+            (spec.download_url.to_string(), checksum_url.to_string())
+        }
+        ChecksumSource::RedirectedDownloadSuffix {
+            allowed_redirect_prefix,
+            suffix,
+        } => {
+            let target = fetcher.resolve_redirect(spec.download_url)?;
+            validate_https_url(&target)?;
+            if !target.starts_with(allowed_redirect_prefix)
+                || target.contains('?')
+                || target.contains('#')
+            {
+                return Err(InstallError::Network {
+                    url: spec.download_url.to_string(),
+                    message: format!(
+                        "Redirection inattendue hors du préfixe autorisé ({allowed_redirect_prefix}) : {target}"
+                    ),
+                });
+            }
+            let checksum_url = format!("{target}{suffix}");
+            (target, checksum_url)
+        }
+    };
+
+    let checksum_doc = fetcher.get_text(&resolved_checksum_url)?;
     let expected_sha256 = parse_sha256_checksum(&checksum_doc, spec.tool, spec.asset_name)?;
 
     fs::create_dir_all(dest_bin_dir).map_err(|source| InstallError::Io {
@@ -261,7 +288,7 @@ pub fn download_verify_and_install_tool(
 
     let tmp_path = unique_temp_file_path(dest_bin_dir, spec.tool.display_name());
     let result = (|| -> Result<PathBuf, InstallError> {
-        fetcher.download_to_file(spec.download_url, &tmp_path)?;
+        fetcher.download_to_file(&resolved_download_url, &tmp_path)?;
 
         let actual_sha256 = compute_file_sha256(&tmp_path)?;
         if actual_sha256 != expected_sha256 {
@@ -352,6 +379,7 @@ mod tests {
     struct MockFetcher {
         texts: HashMap<String, String>,
         binaries: HashMap<String, Vec<u8>>,
+        redirects: HashMap<String, String>,
         download_calls: AtomicUsize,
         text_calls: AtomicUsize,
     }
@@ -361,6 +389,7 @@ mod tests {
             Self {
                 texts: HashMap::new(),
                 binaries: HashMap::new(),
+                redirects: HashMap::new(),
                 download_calls: AtomicUsize::new(0),
                 text_calls: AtomicUsize::new(0),
             }
@@ -373,6 +402,11 @@ mod tests {
 
         fn with_binary(mut self, url: &str, bytes: Vec<u8>) -> Self {
             self.binaries.insert(url.to_string(), bytes);
+            self
+        }
+
+        fn with_redirect(mut self, url: &str, target: &str) -> Self {
+            self.redirects.insert(url.to_string(), target.to_string());
             self
         }
 
@@ -408,6 +442,27 @@ mod tests {
                 context: "mock write".to_string(),
                 source,
             })
+        }
+
+        fn resolve_redirect(&self, url: &str) -> Result<String, InstallError> {
+            validate_https_url(url)?;
+            let target = self
+                .redirects
+                .get(url)
+                .ok_or_else(|| InstallError::Network {
+                    url: url.to_string(),
+                    message: "no redirect mock".to_string(),
+                })?;
+            resolve_redirect_location(url, target)
+        }
+    }
+
+    fn static_checksum_url(spec: &ToolReleaseSpec) -> &'static str {
+        match spec.checksum_source {
+            ChecksumSource::StaticUrl(url) => url,
+            ChecksumSource::RedirectedDownloadSuffix { .. } => {
+                panic!("expected static checksum URL for {:?}", spec.tool)
+            }
         }
     }
 
@@ -542,11 +597,11 @@ mod tests {
         );
 
         let fetcher = MockFetcher::new()
-            .with_text(ytdlp_spec.checksum_url, ytdlp_sums)
+            .with_text(static_checksum_url(&ytdlp_spec), ytdlp_sums)
             .with_binary(ytdlp_spec.download_url, ytdlp_bytes.clone())
-            .with_text(ffmpeg_spec.checksum_url, ffmpeg_hash)
+            .with_text(static_checksum_url(&ffmpeg_spec), ffmpeg_hash)
             .with_binary(ffmpeg_spec.download_url, ffmpeg_zip)
-            .with_text(deno_spec.checksum_url, deno_sum_ps)
+            .with_text(static_checksum_url(&deno_spec), deno_sum_ps)
             .with_binary(deno_spec.download_url, deno_zip);
 
         let xpi_file = root.join("mediadownloader.xpi");
@@ -605,7 +660,10 @@ mod tests {
 
         let wrong_hash = "a".repeat(64);
         let fetcher = MockFetcher::new()
-            .with_text(spec.checksum_url, format!("{wrong_hash}  yt-dlp.exe\n"))
+            .with_text(
+                static_checksum_url(&spec),
+                format!("{wrong_hash}  yt-dlp.exe\n"),
+            )
             .with_binary(spec.download_url, b"corrupted-binary".to_vec());
 
         let err = download_verify_and_install_tool(&spec, platform, &app_bin, &fetcher)
@@ -668,11 +726,26 @@ mod tests {
         );
 
         let desktop =
-            render_linux_desktop_entry(Path::new("/home/user/my $dir/100%/mediadownloader"));
+            render_linux_desktop_entry(Path::new("/home/user/my $dir/100%/mediadownloader"))
+                .expect("valid path should render");
         assert!(desktop.contains("[Desktop Entry]"));
         assert!(desktop.contains("Type=Application"));
-        assert!(desktop.contains(r#"Exec="/home/user/my \$dir/100%%/mediadownloader" serve"#));
+        assert!(desktop.contains(r#"Exec="/home/user/my \\$dir/100%%/mediadownloader" serve"#));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+
+        // Verify FreeDesktop two-stage escaping for \, ", `, $, and %
+        let complex = escape_xdg_exec_arg(r#"/tmp/a\b"c`d$e%f"#).expect("valid arg");
+        assert_eq!(complex, r#"/tmp/a\\\\b\\"c\\`d\\$e%%f"#);
+
+        // Verify newline injection is rejected
+        assert!(matches!(
+            render_linux_desktop_entry(Path::new("/tmp/bad\nExec=evil")),
+            Err(InstallError::Autostart { .. })
+        ));
+        assert!(matches!(
+            escape_xdg_exec_arg("/tmp/bad\rpath"),
+            Err(InstallError::Autostart { .. })
+        ));
 
         let plist =
             render_macos_launch_agent_plist(Path::new("/Applications/Media & Co/mediadownloader"));
@@ -680,5 +753,93 @@ mod tests {
         assert!(plist.contains("<string>/Applications/Media &amp; Co/mediadownloader</string>"));
         assert!(plist.contains("<string>serve</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn resolves_macos_ffmpeg_redirect_and_fetches_resolved_sha256() {
+        let root = unique_test_dir("macos-ffmpeg-redirect");
+        let app_bin = root.join("bin");
+        let platform = Platform::MacOsArm64;
+        let spec = release_spec(ManagedTool::Ffmpeg, platform);
+
+        let resolved_zip_url =
+            "https://ffmpeg.martin-riedl.de/download/macos/arm64/1730000000_7.1/ffmpeg.zip";
+        let resolved_sha_url = format!("{resolved_zip_url}.sha256");
+
+        let ffmpeg_zip = build_zip_bytes(&[("ffmpeg", b"fake-macos-ffmpeg")]);
+        let ffmpeg_hash = compute_bytes_sha256(&ffmpeg_zip);
+
+        // Test relative Location resolution as well as full URL
+        let fetcher = MockFetcher::new()
+            .with_redirect(
+                spec.download_url,
+                "/download/macos/arm64/1730000000_7.1/ffmpeg.zip",
+            )
+            .with_text(&resolved_sha_url, ffmpeg_hash)
+            .with_binary(resolved_zip_url, ffmpeg_zip);
+
+        let installed = download_verify_and_install_tool(&spec, platform, &app_bin, &fetcher)
+            .expect("macOS FFmpeg should resolve redirect and verify SHA-256");
+        assert_eq!(installed, app_bin.join("ffmpeg"));
+        assert_eq!(fs::read(&installed).unwrap(), b"fake-macos-ffmpeg");
+
+        // Redirect outside allowed prefix must be rejected
+        let evil_fetcher =
+            MockFetcher::new().with_redirect(spec.download_url, "https://evil.example/ffmpeg.zip");
+        let err = download_verify_and_install_tool(&spec, platform, &app_bin, &evil_fetcher)
+            .expect_err("redirect outside allowed prefix must be rejected");
+        assert!(matches!(err, InstallError::Network { .. }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn from_current_env_sets_project_dir_to_none() {
+        let opts = InstallOptions::from_current_env(None, true)
+            .expect("from_current_env should succeed in test environment");
+        assert!(
+            opts.lookup_context.project_dir.is_none(),
+            "InstallOptions::from_current_env must not bind project_dir to CWD"
+        );
+    }
+
+    #[test]
+    fn skips_symlink_entries_in_zip_extraction() {
+        let root = unique_test_dir("zip-symlink");
+        let dest = root.join("bin");
+        fs::create_dir_all(&root).unwrap();
+
+        let zip_path = root.join("with-symlink.zip");
+        let cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        // Add a symlink entry named `ffmpeg` first, followed by a regular file in a subdir.
+        writer
+            .add_symlink("ffmpeg", "/etc/passwd", options)
+            .unwrap();
+        writer.start_file("bin/ffmpeg", options).unwrap();
+        writer.write_all(b"real-ffmpeg-binary").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        fs::write(&zip_path, bytes).unwrap();
+
+        let extracted = extract_from_zip(&zip_path, "ffmpeg", "ffmpeg", &[], &dest)
+            .expect("should skip symlink and extract regular binary");
+        assert_eq!(fs::read(extracted).unwrap(), b"real-ffmpeg-binary");
+
+        // If ONLY a symlink entry exists for the required binary, extraction must fail.
+        let symlink_only_zip = root.join("symlink-only.zip");
+        let cursor2 = std::io::Cursor::new(Vec::new());
+        let mut writer2 = zip::ZipWriter::new(cursor2);
+        writer2
+            .add_symlink("ffmpeg", "/etc/passwd", options)
+            .unwrap();
+        fs::write(&symlink_only_zip, writer2.finish().unwrap().into_inner()).unwrap();
+
+        let err = extract_from_zip(&symlink_only_zip, "ffmpeg", "ffmpeg", &[], &dest)
+            .expect_err("symlink-only archive must not satisfy required binary");
+        assert!(matches!(err, InstallError::MissingBinaryInArchive { .. }));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

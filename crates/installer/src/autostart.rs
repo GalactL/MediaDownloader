@@ -23,29 +23,37 @@ pub fn format_windows_run_command(exe_path: &Path) -> String {
 
 /// Escapes an argument for an XDG `.desktop` `Exec=` quoted string.
 ///
-/// Per the FreeDesktop Desktop Entry Specification, inside `"..."`:
-/// `"`, `` ` ``, `$`, and `\` are backslash-escaped, and `%` is escaped as `%%`.
-#[must_use]
-pub fn escape_xdg_exec_arg(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 4);
+/// Per the FreeDesktop Desktop Entry Specification, `.desktop` string unescaping runs before
+/// `Exec` double-quote unescaping:
+/// - `\` is escaped as `\\\\`
+/// - `"`, `` ` ``, and `$` are escaped with two backslashes (`\\"`, `` \\` ``, `\\$`)
+/// - `%` is escaped as `%%`
+/// - Newlines (`\n`, `\r`) are rejected to prevent desktop entry line injection.
+pub fn escape_xdg_exec_arg(arg: &str) -> Result<String, InstallError> {
+    if arg.contains(['\n', '\r']) {
+        return Err(InstallError::Autostart {
+            message: "Le chemin de l'exécutable ne peut pas contenir de saut de ligne.".to_string(),
+        });
+    }
+    let mut out = String::with_capacity(arg.len() + 8);
     for ch in arg.chars() {
         match ch {
-            '\\' | '"' | '`' | '$' => {
-                out.push('\\');
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                out.push_str(r"\\");
                 out.push(ch);
             }
             '%' => out.push_str("%%"),
             _ => out.push(ch),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Renders the Linux `~/.config/autostart/mediadownloader.desktop` file content.
-#[must_use]
-pub fn render_linux_desktop_entry(exe_path: &Path) -> String {
-    let escaped_exe = escape_xdg_exec_arg(&exe_path.to_string_lossy());
-    format!(
+pub fn render_linux_desktop_entry(exe_path: &Path) -> Result<String, InstallError> {
+    let escaped_exe = escape_xdg_exec_arg(&exe_path.to_string_lossy())?;
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=MediaDownloader\n\
@@ -53,7 +61,7 @@ pub fn render_linux_desktop_entry(exe_path: &Path) -> String {
          Exec=\"{escaped_exe}\" serve\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
-    )
+    ))
 }
 
 /// Escapes special XML characters for plist text nodes.
@@ -119,7 +127,8 @@ impl AutostartBackend for SystemAutostartBackend {
             use std::process::Command;
 
             let command_value = format_windows_run_command(exe_path);
-            let output = Command::new("reg.exe")
+            let reg_exe = windows_reg_exe_path();
+            let output = Command::new(&reg_exe)
                 .args([
                     "add",
                     WINDOWS_RUN_KEY,
@@ -159,7 +168,7 @@ impl AutostartBackend for SystemAutostartBackend {
                     source,
                 })?;
             }
-            let content = render_linux_desktop_entry(exe_path);
+            let content = render_linux_desktop_entry(exe_path)?;
             fs::write(&path, content).map_err(|source| InstallError::Io {
                 context: format!("Impossible d'écrire l'entrée autostart {}", path.display()),
                 source,
@@ -203,7 +212,8 @@ impl AutostartBackend for SystemAutostartBackend {
         {
             use std::process::Command;
 
-            let query = Command::new("reg.exe")
+            let reg_exe = windows_reg_exe_path();
+            let query = Command::new(&reg_exe)
                 .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE])
                 .output()
                 .map_err(|err| InstallError::Autostart {
@@ -214,7 +224,7 @@ impl AutostartBackend for SystemAutostartBackend {
                 return Ok(false);
             }
 
-            let output = Command::new("reg.exe")
+            let output = Command::new(&reg_exe)
                 .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
                 .output()
                 .map_err(|err| InstallError::Autostart {
@@ -273,6 +283,15 @@ impl AutostartBackend for SystemAutostartBackend {
             Ok(false)
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_reg_exe_path() -> std::path::PathBuf {
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    system_root.join("System32").join("reg.exe")
 }
 
 #[cfg(target_os = "linux")]

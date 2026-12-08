@@ -102,12 +102,26 @@ pub enum ArchiveFormat {
     TarXz,
 }
 
+/// How the SHA-256 checksum document is located for a [`ToolReleaseSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChecksumSource {
+    /// Static HTTPS URL returning the checksum document.
+    StaticUrl(&'static str),
+    /// Resolve the HTTP redirect target of `download_url`, verify it stays within
+    /// `allowed_redirect_prefix`, and fetch `<resolved_download_url><suffix>`.
+    /// The binary is also downloaded from the resolved URL so binary and checksum match.
+    RedirectedDownloadSuffix {
+        allowed_redirect_prefix: &'static str,
+        suffix: &'static str,
+    },
+}
+
 /// Official release download & checksum metadata for a `(ManagedTool, Platform)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolReleaseSpec {
     pub tool: ManagedTool,
     pub download_url: &'static str,
-    pub checksum_url: &'static str,
+    pub checksum_source: ChecksumSource,
     /// Asset filename used to match lines in multi-file checksum manifests (`SHA2-256SUMS`, `checksums.sha256`).
     pub asset_name: &'static str,
     pub format: ArchiveFormat,
@@ -121,21 +135,27 @@ pub const fn release_spec(tool: ManagedTool, platform: Platform) -> ToolReleaseS
         (ManagedTool::YtDlp, Platform::WindowsX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-            checksum_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            ),
             asset_name: "yt-dlp.exe",
             format: ArchiveFormat::DirectBinary,
         },
         (ManagedTool::YtDlp, Platform::LinuxX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
-            checksum_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            ),
             asset_name: "yt-dlp_linux",
             format: ArchiveFormat::DirectBinary,
         },
         (ManagedTool::YtDlp, Platform::MacOsX64 | Platform::MacOsArm64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos",
-            checksum_url: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            ),
             asset_name: "yt-dlp_macos",
             format: ArchiveFormat::DirectBinary,
         },
@@ -144,28 +164,38 @@ pub const fn release_spec(tool: ManagedTool, platform: Platform) -> ToolReleaseS
         (ManagedTool::Ffmpeg, Platform::WindowsX64) => ToolReleaseSpec {
             tool,
             download_url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            checksum_url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256",
+            ),
             asset_name: "ffmpeg-release-essentials.zip",
             format: ArchiveFormat::Zip,
         },
         (ManagedTool::Ffmpeg, Platform::LinuxX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
-            checksum_url: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256",
+            ),
             asset_name: "ffmpeg-master-latest-linux64-gpl.tar.xz",
             format: ArchiveFormat::TarXz,
         },
         (ManagedTool::Ffmpeg, Platform::MacOsX64) => ToolReleaseSpec {
             tool,
             download_url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip",
-            checksum_url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip.sha256",
+            checksum_source: ChecksumSource::RedirectedDownloadSuffix {
+                allowed_redirect_prefix: "https://ffmpeg.martin-riedl.de/download/",
+                suffix: ".sha256",
+            },
             asset_name: "ffmpeg.zip",
             format: ArchiveFormat::Zip,
         },
         (ManagedTool::Ffmpeg, Platform::MacOsArm64) => ToolReleaseSpec {
             tool,
             download_url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
-            checksum_url: "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip.sha256",
+            checksum_source: ChecksumSource::RedirectedDownloadSuffix {
+                allowed_redirect_prefix: "https://ffmpeg.martin-riedl.de/download/",
+                suffix: ".sha256",
+            },
             asset_name: "ffmpeg.zip",
             format: ArchiveFormat::Zip,
         },
@@ -174,28 +204,36 @@ pub const fn release_spec(tool: ManagedTool, platform: Platform) -> ToolReleaseS
         (ManagedTool::Deno, Platform::WindowsX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
-            checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip.sha256sum",
+            ),
             asset_name: "deno-x86_64-pc-windows-msvc.zip",
             format: ArchiveFormat::Zip,
         },
         (ManagedTool::Deno, Platform::LinuxX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip",
-            checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip.sha256sum",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip.sha256sum",
+            ),
             asset_name: "deno-x86_64-unknown-linux-gnu.zip",
             format: ArchiveFormat::Zip,
         },
         (ManagedTool::Deno, Platform::MacOsX64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip",
-            checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip.sha256sum",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip.sha256sum",
+            ),
             asset_name: "deno-x86_64-apple-darwin.zip",
             format: ArchiveFormat::Zip,
         },
         (ManagedTool::Deno, Platform::MacOsArm64) => ToolReleaseSpec {
             tool,
             download_url: "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip",
-            checksum_url: "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip.sha256sum",
+            checksum_source: ChecksumSource::StaticUrl(
+                "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip.sha256sum",
+            ),
             asset_name: "deno-aarch64-apple-darwin.zip",
             format: ArchiveFormat::Zip,
         },

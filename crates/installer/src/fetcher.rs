@@ -20,6 +20,26 @@ pub fn validate_https_url(url: &str) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// Resolves a `Location` header value against an HTTPS request URL.
+///
+/// Supports absolute `https://` targets and root-relative `/...` paths on the same origin.
+pub fn resolve_redirect_location(base_url: &str, location: &str) -> Result<String, InstallError> {
+    validate_https_url(base_url)?;
+    let trimmed = location.trim();
+    if trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        let rest = &base_url["https://".len()..];
+        let origin_len = rest.find('/').unwrap_or(rest.len());
+        let origin = &base_url[.."https://".len() + origin_len];
+        return Ok(format!("{origin}{trimmed}"));
+    }
+    Err(InstallError::InsecureUrl {
+        url: trimmed.to_string(),
+    })
+}
+
 /// Abstraction over HTTP fetching so unit tests can mock network responses deterministically.
 pub trait HttpFetcher {
     /// Fetches a UTF-8 text resource over HTTPS (e.g. a SHA-256 checksum manifest).
@@ -27,6 +47,10 @@ pub trait HttpFetcher {
 
     /// Downloads a binary resource over HTTPS directly to `dest`.
     fn download_to_file(&self, url: &str, dest: &Path) -> Result<(), InstallError>;
+
+    /// Resolves a single HTTP redirect target (`Location` header) for `url` without downloading
+    /// the target body.
+    fn resolve_redirect(&self, url: &str) -> Result<String, InstallError>;
 }
 
 /// Production HTTP fetcher backed by `ureq` with `rustls`.
@@ -110,6 +134,43 @@ impl HttpFetcher for UreqHttpFetcher {
             source,
         })?;
         Ok(())
+    }
+
+    fn resolve_redirect(&self, url: &str) -> Result<String, InstallError> {
+        validate_https_url(url)?;
+        let response = self
+            .agent
+            .get(url)
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .map_err(|err| InstallError::Network {
+                url: url.to_string(),
+                message: err.to_string(),
+            })?;
+
+        if !response.status().is_redirection() {
+            return Err(InstallError::Network {
+                url: url.to_string(),
+                message: format!(
+                    "Redirection HTTP attendue mais statut {} reçu",
+                    response.status().as_u16()
+                ),
+            });
+        }
+
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| InstallError::Network {
+                url: url.to_string(),
+                message: "En-tête Location manquant ou invalide dans la redirection".to_string(),
+            })?;
+
+        resolve_redirect_location(url, location)
     }
 }
 

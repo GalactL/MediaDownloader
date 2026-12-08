@@ -174,7 +174,7 @@ pub fn resolve_tool(
 
     if let Some(path_value) = path_env {
         for name in executable_names {
-            for dir in std::env::split_paths(path_value) {
+            for dir in std::env::split_paths(path_value).filter(|d| !d.as_os_str().is_empty()) {
                 let candidate = dir.join(name);
                 if is_existing_file(&candidate) {
                     return Some(canonical_or_absolute(candidate));
@@ -355,6 +355,38 @@ mod tests {
         assert_eq!(
             resolve_tool(None, None, names, std::slice::from_ref(&bin_dir), None),
             Some(deno_path)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_empty_path_segments() {
+        let root = unique_test_dir("empty-path-seg");
+        let valid_dir = root.join("bin");
+        fs::create_dir_all(&valid_dir).unwrap();
+
+        let bin_name = ToolKind::YtDlp.executable_names()[0];
+        let valid_bin = valid_dir.join(bin_name);
+        fs::write(&valid_bin, b"stub").unwrap();
+
+        // Leading empty segment must be skipped rather than resolving against CWD.
+        let path_with_empty = std::env::join_paths([Path::new(""), valid_dir.as_path()]).unwrap();
+        assert_eq!(
+            resolve_tool(
+                None,
+                None,
+                ToolKind::YtDlp.executable_names(),
+                &[],
+                Some(path_with_empty.as_os_str()),
+            ),
+            Some(valid_bin)
+        );
+
+        // Purely empty PATH value must return None even if a file exists in CWD.
+        assert_eq!(
+            resolve_tool(None, None, &["Cargo.toml"], &[], Some(OsStr::new("")),),
+            None
         );
 
         let _ = fs::remove_dir_all(&root);
