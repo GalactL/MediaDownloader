@@ -10,7 +10,6 @@ use mediadownloader_core::{
     parse_download_progress_line, parse_ffmpeg_duration, parse_postprocessor_start,
     summarize_download_failure, validate_time_range, DoctorTool, DoctorTools,
     DownloadProgressSmoother, Event, ExitCode, Options, TimeRange, ToolKind, ToolLookupContext,
-    DEFAULT_DISCORD_MAX_SIZE_BYTES,
 };
 
 use crate::args::{
@@ -394,38 +393,37 @@ impl<R: ProcessRunner, T: ToolResolver> Engine<R, T> {
             }
         };
 
-        let probe_req = ProcessRequest::new(
-            ffmpeg_path.clone(),
-            build_ffmpeg_probe_arguments(&downloaded_file),
-        );
-        let mut noop = |_line: &str| {};
-        let probe_res = match self.runner.run(&probe_req, cancel, &mut noop) {
-            Ok(out) => out,
-            Err(err) => {
-                emit_error(
-                    sink,
-                    "probe_failed",
-                    &format!("Impossible de lancer FFmpeg pour lire la durée : {err}"),
-                );
-                return ExitCode::Failure;
-            }
-        };
-
-        if probe_res.cancelled || cancel.load(Ordering::Relaxed) {
-            emit_error(sink, "cancelled", "Traitement annulé.");
-            return ExitCode::Failure;
-        }
-
-        let probed_duration = parse_ffmpeg_duration(&probe_res.output);
-
         let target_limit_bytes = options
             .max_size_mb
-            .map(|mb| (mb * 1024.0 * 1024.0).floor() as u64)
-            .unwrap_or(DEFAULT_DISCORD_MAX_SIZE_BYTES);
+            .map(|mb| (mb * 1024.0 * 1024.0).floor() as u64);
 
-        let (final_source, final_ext, final_stage, final_pass) = if downloaded_size
-            > target_limit_bytes
+        let (final_source, final_ext, final_stage, final_pass) = if let Some(target_limit_bytes) =
+            target_limit_bytes.filter(|&limit| downloaded_size > limit)
         {
+            let probe_req = ProcessRequest::new(
+                ffmpeg_path.clone(),
+                build_ffmpeg_probe_arguments(&downloaded_file),
+            );
+            let mut noop = |_line: &str| {};
+            let probe_res = match self.runner.run(&probe_req, cancel, &mut noop) {
+                Ok(out) => out,
+                Err(err) => {
+                    emit_error(
+                        sink,
+                        "probe_failed",
+                        &format!("Impossible de lancer FFmpeg pour lire la durée : {err}"),
+                    );
+                    return ExitCode::Failure;
+                }
+            };
+
+            if probe_res.cancelled || cancel.load(Ordering::Relaxed) {
+                emit_error(sink, "cancelled", "Traitement annulé.");
+                return ExitCode::Failure;
+            }
+
+            let probed_duration = parse_ffmpeg_duration(&probe_res.output);
+
             let full_duration = match (probed_duration, time_range) {
                 (Some(d), _) => d,
                 (None, Some(range)) => range.duration_seconds(),
@@ -444,10 +442,10 @@ impl<R: ProcessRunner, T: ToolResolver> Engine<R, T> {
                 calculate_encode_plan_for_clip(full_duration, time_range, options.max_size_mb)
             else {
                 emit_error(
-                    sink,
-                    "encode_plan_impossible",
-                    "La durée de la vidéo est trop longue pour respecter la taille maximale demandée.",
-                );
+                        sink,
+                        "encode_plan_impossible",
+                        "La durée de la vidéo est trop longue pour respecter la taille maximale demandée.",
+                    );
                 return ExitCode::Failure;
             };
 
@@ -518,8 +516,8 @@ impl<R: ProcessRunner, T: ToolResolver> Engine<R, T> {
                 }
             }
 
-            match fs::metadata(&encoded_path) {
-                Ok(meta) if meta.len() > 0 => {}
+            let encoded_size = match fs::metadata(&encoded_path) {
+                Ok(meta) if meta.len() > 0 => meta.len(),
                 _ => {
                     emit_error(
                         sink,
@@ -528,6 +526,19 @@ impl<R: ProcessRunner, T: ToolResolver> Engine<R, T> {
                     );
                     return ExitCode::Failure;
                 }
+            };
+
+            if encoded_size > target_limit_bytes {
+                emit_error(
+                        sink,
+                        "size_exceeded",
+                        &format!(
+                            "Le fichier réencodé ({:.2} Mo) dépasse la taille maximale demandée ({:.2} Mo).",
+                            encoded_size as f64 / (1024.0 * 1024.0),
+                            target_limit_bytes as f64 / (1024.0 * 1024.0),
+                        ),
+                    );
+                return ExitCode::Failure;
             }
 
             (encoded_path, "mp4".to_string(), "encode", Some(2u8))

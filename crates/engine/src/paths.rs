@@ -66,9 +66,23 @@ fn windows_known_videos_dir() -> Option<PathBuf> {
         fn CoTaskMemFree(pv: *mut std::ffi::c_void);
     }
 
+    struct CoTaskMemGuard(*mut u16);
+
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `SHGetKnownFolderPath` and must be freed with `CoTaskMemFree`.
+                unsafe {
+                    CoTaskMemFree(self.0.cast());
+                }
+            }
+        }
+    }
+
     let mut raw_path: *mut u16 = ptr::null_mut();
-    // SAFETY: `FOLDERID_VIDEOS` is a valid static GUID and `raw_path` is freed with `CoTaskMemFree`.
+    // SAFETY: `FOLDERID_VIDEOS` is a valid static GUID and `raw_path` is freed by `CoTaskMemGuard`.
     let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_VIDEOS, 0, ptr::null_mut(), &mut raw_path) };
+    let _guard = CoTaskMemGuard(raw_path);
     if hr != 0 || raw_path.is_null() {
         return None;
     }
@@ -81,7 +95,6 @@ fn windows_known_videos_dir() -> Option<PathBuf> {
         }
         let slice = std::slice::from_raw_parts(raw_path, len);
         let os_str = OsString::from_wide(slice);
-        CoTaskMemFree(raw_path.cast());
         PathBuf::from(os_str)
     };
 

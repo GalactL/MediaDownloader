@@ -34,10 +34,6 @@ impl MockRunner {
             actions: Mutex::new(VecDeque::from(actions)),
         }
     }
-
-    fn recorded_requests(&self) -> Vec<ProcessRequest> {
-        self.recorded.lock().unwrap().clone()
-    }
 }
 
 impl ProcessRunner for MockRunner {
@@ -284,15 +280,8 @@ fn download_pipeline_without_reencode_streams_progress_and_cleans_temp_dir() {
         })
     });
 
-    let probe_duration_action: ScriptAction = Box::new(|_req, _cancel, _on_line| {
-        Ok(ProcessOutput {
-            exit_code: 1, // ffmpeg -i without output normally exits 1
-            cancelled: false,
-            output: "  Duration: 00:00:30.00, start: 0.000000, bitrate: 500 kb/s".to_string(),
-        })
-    });
-
-    let runner = MockRunner::new(vec![download_action, probe_duration_action]);
+    let runner = MockRunner::new(vec![download_action]);
+    let recorded = runner.recorded.clone();
     let engine = Engine::with_runner_and_resolver(runner, MockResolver::all_present());
     let cancel = Arc::new(AtomicBool::new(false));
     let mut events = Vec::new();
@@ -344,6 +333,144 @@ fn download_pipeline_without_reencode_streams_progress_and_cleans_temp_dir() {
     assert!(events
         .iter()
         .any(|e| matches!(e, Event::Completed { bytes, .. } if *bytes == 2048)));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        1,
+        "ffmpeg must not be invoked when max_size_mb is None"
+    );
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn download_over_20_mib_without_max_size_mb_skips_ffmpeg_and_keeps_non_mp4_untouched() {
+    let out_dir = unique_test_dir("dl-large-unlimited");
+    let large_size = 21 * 1024 * 1024; // > 20 MiB
+
+    let download_action: ScriptAction = Box::new(move |req, _cancel, on_line| {
+        let work_dir = req.working_dir.as_ref().expect("working_dir must be set");
+        on_line("__MD_DL__:large123");
+        fs::write(work_dir.join("source.mkv"), vec![0xABu8; large_size]).unwrap();
+        Ok(ProcessOutput {
+            exit_code: 0,
+            cancelled: false,
+            output: String::new(),
+        })
+    });
+
+    let runner = MockRunner::new(vec![download_action]);
+    let recorded = runner.recorded.clone();
+    let engine = Engine::with_runner_and_resolver(runner, MockResolver::all_present());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut events = Vec::new();
+
+    let opts = Options {
+        url: "https://example.test/large-video".to_string(),
+        output_directory: Some(out_dir.clone()),
+        title: "Grande Video".to_string(),
+        format: "mkv".to_string(),
+        max_size_mb: None,
+        ..Options::default()
+    };
+
+    let code = engine.download(&opts, &mut events, &cancel);
+    assert_eq!(code, ExitCode::Ok, "events: {events:?}");
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "only yt-dlp should be invoked");
+    assert_eq!(reqs[0].executable, PathBuf::from("/mock/bin/yt-dlp"));
+
+    let expected_file = out_dir.join("Grande Video.mkv");
+    assert!(expected_file.is_file());
+    assert_eq!(
+        fs::metadata(&expected_file).unwrap().len(),
+        large_size as u64
+    );
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::EncodingPlan { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::Completed { bytes, .. } if *bytes == large_size as u64)));
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn download_pipeline_rejects_oversized_reencoded_file_with_size_exceeded() {
+    let out_dir = unique_test_dir("dl-size-exceeded");
+
+    let download_action: ScriptAction = Box::new(|req, _cancel, on_line| {
+        let work_dir = req.working_dir.as_ref().unwrap();
+        on_line("__MD_DL__:oversized");
+        fs::write(work_dir.join("source.mp4"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        Ok(ProcessOutput {
+            exit_code: 0,
+            cancelled: false,
+            output: String::new(),
+        })
+    });
+
+    let probe_duration_action: ScriptAction = Box::new(|_req, _cancel, _on_line| {
+        Ok(ProcessOutput {
+            exit_code: 1,
+            cancelled: false,
+            output: "  Duration: 00:00:20.00, start: 0.000000".to_string(),
+        })
+    });
+
+    let pass1_action: ScriptAction = Box::new(|_req, _cancel, _on_line| {
+        Ok(ProcessOutput {
+            exit_code: 0,
+            cancelled: false,
+            output: String::new(),
+        })
+    });
+
+    let pass2_action: ScriptAction = Box::new(|req, _cancel, _on_line| {
+        let dest = PathBuf::from(req.args.last().unwrap());
+        // Write 1.5 MiB (> 1.0 MiB limit)
+        fs::write(&dest, vec![1u8; 1536 * 1024]).unwrap();
+        Ok(ProcessOutput {
+            exit_code: 0,
+            cancelled: false,
+            output: String::new(),
+        })
+    });
+
+    let runner = MockRunner::new(vec![
+        download_action,
+        probe_duration_action,
+        pass1_action,
+        pass2_action,
+    ]);
+    let engine = Engine::with_runner_and_resolver(runner, MockResolver::all_present());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut events = Vec::new();
+
+    let opts = Options {
+        url: "https://example.test/oversized".to_string(),
+        output_directory: Some(out_dir.clone()),
+        title: "Trop Gros".to_string(),
+        max_size_mb: Some(1.0),
+        ..Options::default()
+    };
+
+    let code = engine.download(&opts, &mut events, &cancel);
+    assert_eq!(code, ExitCode::Failure);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error { code, .. } if code == "size_exceeded")),
+        "expected size_exceeded error event, got: {events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Completed { .. })));
+    assert!(!out_dir.join("Trop Gros.mp4").exists());
+    assert_eq!(
+        fs::read_dir(&out_dir).unwrap().count(),
+        0,
+        "output dir should have no moved file or leftover temp dir"
+    );
 
     let _ = fs::remove_dir_all(&out_dir);
 }
