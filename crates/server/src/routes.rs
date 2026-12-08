@@ -1,5 +1,6 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket};
@@ -12,6 +13,7 @@ use axum::{Json, Router};
 use mediadownloader_core::{Command, DoctorTool, DoctorTools, Event, ExitCode, Options};
 use mediadownloader_engine::{ProcessRunner, ToolResolver};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{watch, Semaphore};
 
 use crate::jobs::{EnqueueError, JobManager, SequencedJobEvent};
 use crate::models::{
@@ -23,12 +25,48 @@ use crate::security::{security_middleware, SecurityPolicy, MAX_BODY_BYTES};
 /// Shared router state passed to HTTP and WebSocket handlers.
 pub struct AppState<R, T> {
     pub jobs: JobManager<R, T>,
+    pub probe_semaphore: Arc<Semaphore>,
+    pub doctor_semaphore: Arc<Semaphore>,
+    pub probe_timeout: Duration,
+    pub doctor_timeout: Duration,
 }
 
 impl<R, T> Clone for AppState<R, T> {
     fn clone(&self) -> Self {
         Self {
             jobs: self.jobs.clone(),
+            probe_semaphore: Arc::clone(&self.probe_semaphore),
+            doctor_semaphore: Arc::clone(&self.doctor_semaphore),
+            probe_timeout: self.probe_timeout,
+            doctor_timeout: self.doctor_timeout,
+        }
+    }
+}
+
+/// RAII guard that sets `cancel = true` if dropped before [`CancelOnDrop::disarm`] is called
+/// (e.g., when an HTTP client disconnects mid-request).
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -64,18 +102,50 @@ where
     R: ProcessRunner + 'static,
     T: ToolResolver + 'static,
 {
+    let Ok(permit) = Arc::clone(&state.doctor_semaphore).try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse::new(
+                "too_many_requests",
+                "Trop de diagnostics en cours. Veuillez réessayer plus tard.",
+            )),
+        )
+            .into_response();
+    };
+
     let engine = state.jobs.engine();
-    let result = tokio::task::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
+    let worker_cancel = Arc::clone(&cancel);
+
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let options = Options {
             command: Command::Doctor,
             ..Options::default()
         };
-        let cancel = Arc::new(AtomicBool::new(false));
         let mut events = Vec::new();
-        let exit_code = engine.doctor(&options, &mut events, &cancel);
+        let exit_code = engine.doctor(&options, &mut events, &worker_cancel);
         (exit_code, events)
-    })
-    .await;
+    });
+
+    let result = match tokio::time::timeout(state.doctor_timeout, handle).await {
+        Ok(res) => {
+            cancel_guard.disarm();
+            res
+        }
+        Err(_elapsed) => {
+            cancel.store(true, Ordering::SeqCst);
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorResponse::new(
+                    "timeout",
+                    "Le diagnostic a dépassé le délai maximal autorisé.",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let (exit_code, events) = match result {
         Ok(res) => res,
@@ -168,14 +238,46 @@ where
         }
     };
 
+    let Ok(permit) = Arc::clone(&state.probe_semaphore).try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse::new(
+                "too_many_requests",
+                "Trop d'inspections en cours. Veuillez réessayer plus tard.",
+            )),
+        )
+            .into_response();
+    };
+
     let engine = state.jobs.engine();
-    let result = tokio::task::spawn_blocking(move || {
-        let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel));
+    let worker_cancel = Arc::clone(&cancel);
+
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let mut events = Vec::new();
-        let exit_code = engine.probe(&options, &mut events, &cancel);
+        let exit_code = engine.probe(&options, &mut events, &worker_cancel);
         (exit_code, events)
-    })
-    .await;
+    });
+
+    let result = match tokio::time::timeout(state.probe_timeout, handle).await {
+        Ok(res) => {
+            cancel_guard.disarm();
+            res
+        }
+        Err(_elapsed) => {
+            cancel.store(true, Ordering::SeqCst);
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorResponse::new(
+                    "timeout",
+                    "L'inspection de la vidéo a dépassé le délai maximal autorisé.",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let (exit_code, events) = match result {
         Ok(res) => res,
@@ -257,6 +359,14 @@ where
             )),
         )
             .into_response(),
+        Err(EnqueueError::ShuttingDown) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse::new(
+                "shutting_down",
+                "Le démon est en cours d'arrêt et n'accepte plus de nouvelles tâches.",
+            )),
+        )
+            .into_response(),
         Err(EnqueueError::IdGeneration(message)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("internal_error", message)),
@@ -299,7 +409,8 @@ where
     let Some((snapshot, rx)) = state.jobs.subscribe(None) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    ws.on_upgrade(move |socket| stream_events(socket, snapshot, rx, None))
+    let shutdown_rx = state.jobs.shutdown_receiver();
+    ws.on_upgrade(move |socket| stream_events(socket, snapshot, rx, shutdown_rx, None))
 }
 
 async fn ws_job_handler<R, T>(
@@ -318,15 +429,22 @@ where
         )
             .into_response();
     };
-    ws.on_upgrade(move |socket| stream_events(socket, snapshot, rx, Some(job_id)))
+    let shutdown_rx = state.jobs.shutdown_receiver();
+    ws.on_upgrade(move |socket| stream_events(socket, snapshot, rx, shutdown_rx, Some(job_id)))
 }
 
 async fn stream_events(
     mut socket: WebSocket,
     snapshot: Vec<SequencedJobEvent>,
     mut rx: tokio::sync::broadcast::Receiver<SequencedJobEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
     job_filter: Option<String>,
 ) {
+    if *shutdown_rx.borrow() {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+
     let mut last_seq = 0u64;
 
     for ev in snapshot {
@@ -338,6 +456,12 @@ async fn stream_events(
 
     loop {
         tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(ev) => {

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use axum::extract::{Request, State};
 use axum::http::header::{
     self, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -15,7 +17,7 @@ use crate::token::constant_time_eq;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Security configuration enforced on every HTTP and WebSocket request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecurityPolicy {
     /// Expected `Host` header value (`127.0.0.1:<actual_port>`).
     pub expected_host: String,
@@ -27,6 +29,17 @@ pub struct SecurityPolicy {
     /// Test-only escape hatch allowing requests without an `Origin` header.
     /// Always `false` in production `serve`.
     pub allow_missing_origin: bool,
+}
+
+impl fmt::Debug for SecurityPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityPolicy")
+            .field("expected_host", &self.expected_host)
+            .field("token", &"[REDACTED]")
+            .field("allowed_origins", &self.allowed_origins)
+            .field("allow_missing_origin", &self.allow_missing_origin)
+            .finish()
+    }
 }
 
 impl SecurityPolicy {
@@ -156,7 +169,15 @@ pub async fn security_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    // 1. Validate Host header (DNS rebinding protection).
+    // 1. Validate Host header (DNS rebinding & header smuggling protection).
+    let host_count = request.headers().get_all(HOST).iter().count();
+    if host_count > 1 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "En-tête Host dupliqué.",
+        );
+    }
     let host = request.headers().get(HOST).and_then(|v| v.to_str().ok());
     if !host.is_some_and(|h| policy.is_valid_host(h)) {
         return json_error(
@@ -167,6 +188,14 @@ pub async fn security_middleware(
     }
 
     // 2. Validate Origin header on both HTTP and WebSocket handshakes.
+    let origin_count = request.headers().get_all(ORIGIN).iter().count();
+    if origin_count > 1 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "En-tête Origin dupliqué.",
+        );
+    }
     let origin = request
         .headers()
         .get(ORIGIN)
@@ -178,6 +207,35 @@ pub async fn security_middleware(
             "invalid_origin",
             "Origine refusée : seule l'extension Firefox autorisée peut accéder au démon local.",
         );
+    }
+
+    // Reject duplicate security-sensitive headers before further processing.
+    if request.headers().get_all(AUTHORIZATION).iter().count() > 1 {
+        let mut response = json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "En-tête Authorization dupliqué.",
+        );
+        apply_cors_headers(&mut response, origin.as_deref());
+        return response;
+    }
+    if request.headers().get_all(CONTENT_LENGTH).iter().count() > 1 {
+        let mut response = json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "En-tête Content-Length dupliqué.",
+        );
+        apply_cors_headers(&mut response, origin.as_deref());
+        return response;
+    }
+    if request.headers().get_all(CONTENT_TYPE).iter().count() > 1 {
+        let mut response = json_error(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "En-tête Content-Type dupliqué.",
+        );
+        apply_cors_headers(&mut response, origin.as_deref());
+        return response;
     }
 
     // 3. Handle CORS preflight OPTIONS after Host & Origin have been verified.
@@ -215,14 +273,36 @@ pub async fn security_middleware(
         return response;
     }
 
-    // 5. Reject oversized payloads early when Content-Length exceeds 64 KiB.
-    if let Some(content_length) = request
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        if content_length > MAX_BODY_BYTES {
+    // 5. Reject malformed, overflowing, or oversized Content-Length (> 64 KiB) early.
+    if let Some(raw_cl) = request.headers().get(CONTENT_LENGTH) {
+        let Some(cl_str) = raw_cl.to_str().ok() else {
+            let mut response = json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_content_length",
+                "En-tête Content-Length invalide.",
+            );
+            apply_cors_headers(&mut response, origin.as_deref());
+            return response;
+        };
+        if cl_str.is_empty() || !cl_str.bytes().all(|b| b.is_ascii_digit()) {
+            let mut response = json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_content_length",
+                "En-tête Content-Length malformé.",
+            );
+            apply_cors_headers(&mut response, origin.as_deref());
+            return response;
+        }
+        let Ok(content_length) = cl_str.parse::<u64>() else {
+            let mut response = json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_content_length",
+                "En-tête Content-Length hors limites.",
+            );
+            apply_cors_headers(&mut response, origin.as_deref());
+            return response;
+        };
+        if content_length > MAX_BODY_BYTES as u64 {
             let mut response = json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
@@ -285,5 +365,9 @@ mod tests {
         assert!(
             policy.is_valid_origin(Some("moz-extension://12345678-1234-4abc-8def-1234567890ab"))
         );
+
+        let debug = format!("{policy:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(&policy.token));
     }
 }

@@ -56,9 +56,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&lhs, &rhs) in a.iter().zip(b.iter()) {
-        diff |= lhs ^ rhs;
+        diff = std::hint::black_box(diff | (lhs ^ rhs));
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Returns the default per-user token file path:
@@ -108,14 +108,21 @@ pub fn load_or_create_token(path: &Path) -> io::Result<String> {
         let existing = fs::read_to_string(path)?;
         let trimmed = existing.trim();
         if is_valid_token_format(trimmed) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
             return Ok(trimmed.to_ascii_lowercase());
         }
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        let parent_existed = parent.exists();
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        {
+        if !parent_existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
@@ -194,5 +201,59 @@ mod tests {
         assert_eq!(first, second);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_token_file_and_parent_permissions_are_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir =
+            env::temp_dir().join(format!("md-token-perm-test-{}-{nanos}", std::process::id()));
+        let new_parent = base_dir.join("created-parent");
+        let token_path = new_parent.join("token");
+
+        let created = load_or_create_token(&token_path).expect("should create token");
+        assert!(is_valid_token_format(&created));
+
+        let file_mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "newly created token file must be 0o600");
+        let parent_mode = fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700, "newly created parent dir must be 0o700");
+
+        // Loosen permissions on existing valid token file and verify reload tightens them back to 0o600
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let reloaded = load_or_create_token(&token_path).expect("should reload token");
+        assert_eq!(reloaded, created);
+        let tightened_mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            tightened_mode, 0o600,
+            "existing valid token file must be tightened to 0o600"
+        );
+
+        // Pre-existing parent directory must keep its original permissions
+        let existing_parent = base_dir.join("existing-parent");
+        fs::create_dir_all(&existing_parent).unwrap();
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let token_in_existing = existing_parent.join("token");
+        let _ = load_or_create_token(&token_in_existing).expect("should create token");
+        let existing_parent_mode =
+            fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            existing_parent_mode, 0o755,
+            "pre-existing parent dir permissions must not be overwritten"
+        );
+        let second_file_mode = fs::metadata(&token_in_existing)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(second_file_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
