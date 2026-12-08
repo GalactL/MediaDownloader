@@ -46,3 +46,13 @@ cookies-*.txt
 *.gz
 *.tmp
 *.bak
+
+# Outils IA / orchestration (non versionnés)
+.gearbox/
+.steelthread/
+.claude/
+.gemini/
+.agents/
+CLAUDE.md
+GEMINI.md
+AGENTS.md
