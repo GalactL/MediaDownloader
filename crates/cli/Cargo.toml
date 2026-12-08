@@ -1,0 +1,14 @@
+[package]
+name = "mediadownloader-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mediadownloader"
+path = "src/main.rs"
+
+[dependencies]
+ctrlc = "3"
+mediadownloader-core = { path = "../core" }
+mediadownloader-engine = { path = "../engine" }
+serde_json = { workspace = true }

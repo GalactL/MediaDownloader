@@ -16,16 +16,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - name: Télécharger les dépendances Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/install-dependencies.ps1
-      - name: Configurer
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - name: Compiler
-        run: cmake --build build --config Release --parallel
-      - name: Tester
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Installer la chaîne d'outils Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Vérifier le formatage
+        run: cargo fmt --check
+      - name: Analyser avec Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tester l'espace de travail
+        run: cargo test --workspace
 
   extension:
     runs-on: ubuntu-latest
