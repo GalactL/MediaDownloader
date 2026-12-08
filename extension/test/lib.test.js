@@ -247,3 +247,183 @@ test("timecode formats a duration as a placeholder example", () => {
   assert.equal(lib.timecode(3725.4), "01:02:05");
   for (const bad of [0, -5, NaN, undefined, "x"]) assert.equal(lib.timecode(bad), "00:00:00");
 });
+
+test("validateBackendUrl: strict transport guard and WS scheme derivation", () => {
+  const local = lib.validateBackendUrl(lib.DEFAULT_BACKEND_URL);
+  assert.equal(local.ok, true);
+  assert.equal(local.httpBase, "http://127.0.0.1:48791");
+  assert.equal(local.wsBase, "ws://127.0.0.1:48791");
+  assert.equal(local.isLoopback, true);
+
+  const remote = lib.validateBackendUrl("https://vps.example.com");
+  assert.equal(remote.ok, true);
+  assert.equal(remote.httpBase, "https://vps.example.com");
+  assert.equal(remote.wsBase, "wss://vps.example.com");
+  assert.equal(remote.isLoopback, false);
+
+  const remotePath = lib.validateBackendUrl("https://vps.example.com:8443/api/");
+  assert.equal(remotePath.ok, true);
+  assert.equal(remotePath.httpBase, "https://vps.example.com:8443/api");
+  assert.equal(remotePath.wsBase, "wss://vps.example.com:8443/api");
+  assert.equal(remotePath.isLoopback, false);
+
+  for (const insecure of [
+    "http://vps.example.com",
+    "http://vps.example.com:48791",
+    "http://localhost:48791",
+    "http://192.168.1.10:48791",
+    "http://[::1]:48791",
+  ]) {
+    assert.deepEqual(lib.validateBackendUrl(insecure), { ok: false, code: "insecure_backend_url" }, insecure);
+  }
+
+  for (const invalid of [
+    "",
+    "   ",
+    "not-a-url",
+    "ftp://127.0.0.1:48791",
+    "file:///etc/passwd",
+    "ws://127.0.0.1:48791",
+    "http://user:pass@127.0.0.1:48791",
+    "http://127.0.0.1:48791?token=abc",
+    "https://vps.example.com#frag",
+  ]) {
+    assert.deepEqual(lib.validateBackendUrl(invalid), { ok: false, code: "invalid_backend_url" }, invalid);
+  }
+});
+
+test("token isolation: localToken is attached only to 127.0.0.1 loopback", () => {
+  const local = lib.validateBackendUrl("http://127.0.0.1:48791");
+  const remote = lib.validateBackendUrl("https://vps.example.com");
+  const secret = "deadbeef0123456789";
+
+  assert.deepEqual(lib.buildHttpHeaders(local, secret, true), {
+    "Content-Type": "application/json",
+    Authorization: "Bearer " + secret,
+  });
+  assert.deepEqual(lib.buildHttpHeaders(local, secret, false), {
+    Authorization: "Bearer " + secret,
+  });
+  assert.deepEqual(lib.buildHttpHeaders(local, "   ", true), {
+    "Content-Type": "application/json",
+  });
+
+  // Never leak localToken to remote HTTPS hosts.
+  assert.deepEqual(lib.buildHttpHeaders(remote, secret, true), {
+    "Content-Type": "application/json",
+  });
+  assert.deepEqual(lib.buildHttpHeaders(remote, secret, false), {});
+
+  assert.equal(
+    lib.buildWebSocketUrl(local, "/ws/jobs/job-1", secret),
+    "ws://127.0.0.1:48791/ws/jobs/job-1?token=" + secret,
+  );
+  assert.equal(
+    lib.buildWebSocketUrl(local, "/ws/jobs/job-1", ""),
+    "ws://127.0.0.1:48791/ws/jobs/job-1",
+  );
+  assert.equal(
+    lib.buildWebSocketUrl(remote, "/ws/jobs/job-1", secret),
+    "wss://vps.example.com/ws/jobs/job-1",
+  );
+});
+
+test("mapDownloadToJobBody maps Discord 20 Mo default and daemon fields", () => {
+  assert.deepEqual(
+    lib.mapDownloadToJobBody({
+      type: "download",
+      url: "https://www.youtube.com/watch?v=abc",
+      outputDirectory: " C:\\Videos ",
+      quality: "720",
+      format: "mp4",
+      title: "My Clip",
+      discord: true,
+      startTime: 10,
+      endTime: 30,
+      cookiesFromBrowser: "firefox",
+      lowResources: true,
+      overwrite: true,
+    }),
+    {
+      url: "https://www.youtube.com/watch?v=abc",
+      outputDir: "C:\\Videos",
+      quality: "720",
+      format: "mp4",
+      title: "My Clip",
+      discord: true,
+      maxSizeMb: 20,
+      startTime: 10,
+      endTime: 30,
+      cookiesFromBrowser: "firefox",
+      lowResources: true,
+      overwrite: true,
+    },
+  );
+  // Explicit maxSizeMb takes precedence over Discord 20 Mo default.
+  assert.equal(lib.mapDownloadToJobBody({ url: "u", discord: true, maxSizeMb: 8 }).maxSizeMb, 8);
+  assert.ok(!("maxSizeMb" in lib.mapDownloadToJobBody({ url: "u" })));
+});
+
+test("WS job event mapping and HTTP error mapping", () => {
+  assert.deepEqual(
+    lib.mapJobEvent({ jobId: "j1", type: "started", outputDirectory: "/tmp" }, "42"),
+    { type: "started", id: "42", jobId: "j1", outputDirectory: "/tmp" },
+  );
+  assert.deepEqual(
+    lib.mapJobEvent({ jobId: "j1", type: "phase", stage: "queued" }, "42"),
+    { type: "phase", id: "42", jobId: "j1", stage: "queued" },
+  );
+  assert.deepEqual(
+    lib.mapJobEvent({ jobId: "j1", type: "progress", stage: "encode", percent: 55.5, pass: 2 }, "42"),
+    { type: "progress", id: "42", jobId: "j1", stage: "encode", percent: 55.5, pass: 2 },
+  );
+  assert.deepEqual(
+    lib.mapJobEvent({ jobId: "j1", type: "completed", path: "/tmp/a.mp4", bytes: 1024 }, "42"),
+    { type: "completed", id: "42", jobId: "j1", path: "/tmp/a.mp4", bytes: 1024 },
+  );
+  // Raw error messages from daemon are not forwarded to the UI; only code is preserved.
+  assert.deepEqual(
+    lib.mapJobEvent({ jobId: "j1", type: "error", code: "cancelled", message: "raw" }, "42"),
+    { type: "error", id: "42", jobId: "j1", code: "cancelled" },
+  );
+  assert.equal(lib.mapJobEvent({ type: "unknown" }, "42"), null);
+
+  assert.equal(lib.isTerminalJobEvent({ type: "completed" }), true);
+  assert.equal(lib.isTerminalJobEvent({ type: "error" }), true);
+  assert.equal(lib.isTerminalJobEvent({ type: "progress" }), false);
+  assert.equal(lib.isTerminalJobEvent({ type: "phase" }), false);
+
+  assert.equal(lib.mapHttpErrorCode(401, { error: { code: "unauthorized", message: "x" } }), "unauthorized");
+  assert.equal(lib.mapHttpErrorCode(429, null), "too_many_requests");
+  assert.equal(lib.mapHttpErrorCode(504, null), "timeout");
+  assert.equal(lib.mapHttpErrorCode(404, null), "job_not_found");
+});
+
+test("WebSocket reconnection state handles backoff, reset, terminal stop and exhaustion", () => {
+  const state = lib.createReconnectState({ baseDelayMs: 500, maxDelayMs: 2000, maxAttempts: 4 });
+  assert.deepEqual(lib.reconnectOnClose(state), { shouldReconnect: true, exhausted: false, delayMs: 500 });
+  assert.deepEqual(lib.reconnectOnClose(state), { shouldReconnect: true, exhausted: false, delayMs: 1000 });
+  assert.deepEqual(lib.reconnectOnClose(state), { shouldReconnect: true, exhausted: false, delayMs: 2000 });
+  // Successful reconnect resets attempt counter.
+  lib.reconnectOnOpen(state);
+  assert.equal(state.attempt, 0);
+  assert.deepEqual(lib.reconnectOnClose(state), { shouldReconnect: true, exhausted: false, delayMs: 500 });
+  // Exhaustion after maxAttempts.
+  const limited = lib.createReconnectState({ baseDelayMs: 100, maxDelayMs: 1000, maxAttempts: 2 });
+  assert.equal(lib.reconnectOnClose(limited).shouldReconnect, true);
+  assert.equal(lib.reconnectOnClose(limited).shouldReconnect, true);
+  assert.deepEqual(lib.reconnectOnClose(limited), { shouldReconnect: false, exhausted: true, delayMs: 0 });
+  // Terminal job event disables further reconnection.
+  const done = lib.createReconnectState();
+  lib.reconnectOnTerminal(done);
+  assert.deepEqual(lib.reconnectOnClose(done), { shouldReconnect: false, exhausted: false, delayMs: 0 });
+});
+
+test("manifest.json uses HTTP loopback permission without nativeMessaging", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "manifest.json"), "utf8"));
+  assert.equal(manifest.manifest_version, 2);
+  assert.equal(manifest.browser_specific_settings.gecko.id, "mediadownloader@localhost");
+  assert.ok(!manifest.permissions.includes("nativeMessaging"));
+  assert.ok(manifest.permissions.includes("http://127.0.0.1/*"));
+  assert.ok(manifest.permissions.includes("storage"));
+});

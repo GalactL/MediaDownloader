@@ -9,7 +9,7 @@
       "data_collection_permissions": { "required": ["none"] }
     }
   },
-  "permissions": ["nativeMessaging", "storage"],
+  "permissions": ["http://127.0.0.1/*", "storage"],
   "browser_action": {
     "default_title": "MediaDownloader",
     "default_icon": "icons/icon.svg",
@@ -17,7 +17,7 @@
   },
   "icons": { "48": "icons/icon.svg", "96": "icons/icon.svg" },
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["i18n.js", "lib.js", "background.js"],
     "persistent": false
   },
   "content_scripts": [

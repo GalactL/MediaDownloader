@@ -167,7 +167,158 @@
     return { text: i18n.translate(language, "progress.withPercent", { phase, percent: Math.round(overall) }), percent: overall };
   }
 
-  const api = { timecode, parseTime, validateRange, parseMaxSize, buildDownloadRequest, qualityOptions, errorKey, INSTALL_URL, DEFAULT_SETTINGS, normalizeSettings, isCalm, validateOutputDirectory, sameFolder, MAX_SIZE_MB, isVideoPage, canonicalUrl, phaseLabel, overallPercent, progressView };
+  const DEFAULT_BACKEND_URL = "http://127.0.0.1:48791";
+  const TERMINAL_JOB_EVENTS = new Set(["completed", "error"]);
+
+  // Strict transport guard: allows http://127.0.0.1 (loopback) and https:// remote hosts;
+  // rejects any non-loopback http:// URL, embedded credentials, query strings, or fragments.
+  function validateBackendUrl(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return { ok: false, code: "invalid_backend_url" };
+    let url;
+    try { url = new URL(text); } catch { return { ok: false, code: "invalid_backend_url" }; }
+    if (url.username || url.password || url.search || url.hash) return { ok: false, code: "invalid_backend_url" };
+    if (url.protocol !== "http:" && url.protocol !== "https:") return { ok: false, code: "invalid_backend_url" };
+    const isLoopback = url.hostname === "127.0.0.1";
+    if (url.protocol === "http:" && !isLoopback) return { ok: false, code: "insecure_backend_url" };
+    const basePath = url.pathname.replace(/\/+$/, "");
+    const httpBase = url.origin + basePath;
+    const wsBase = (url.protocol === "https:" ? "wss:" : "ws:") + "//" + url.host + basePath;
+    return { ok: true, httpBase, wsBase, isLoopback, protocol: url.protocol, hostname: url.hostname, port: url.port };
+  }
+
+  // Token isolation: localToken is ONLY attached to 127.0.0.1 loopback requests.
+  function buildHttpHeaders(backend, localToken, hasJsonBody) {
+    const headers = {};
+    if (hasJsonBody) headers["Content-Type"] = "application/json";
+    const token = typeof localToken === "string" ? localToken.trim() : "";
+    if (backend && backend.ok && backend.isLoopback && token) headers["Authorization"] = "Bearer " + token;
+    return headers;
+  }
+
+  // Token isolation: ?token= is ONLY appended to 127.0.0.1 loopback WebSocket URLs.
+  function buildWebSocketUrl(backend, path, localToken) {
+    if (!backend || !backend.ok) throw new Error("Invalid backend configuration");
+    const suffix = String(path || "").startsWith("/") ? String(path) : "/" + String(path || "");
+    const base = backend.wsBase + suffix;
+    const token = typeof localToken === "string" ? localToken.trim() : "";
+    if (!backend.isLoopback || !token) return base;
+    const sep = base.includes("?") ? "&" : "?";
+    return base + sep + "token=" + encodeURIComponent(token);
+  }
+
+  // Maps an extension download message to the Rust HTTP daemon's POST /jobs body.
+  function mapDownloadToJobBody(payload) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    const body = { url: String(p.url || "") };
+    const outputDir = typeof p.outputDir === "string" ? p.outputDir.trim()
+      : typeof p.outputDirectory === "string" ? p.outputDirectory.trim() : "";
+    if (outputDir) body.outputDir = outputDir;
+    if (p.quality && p.quality !== "best") body.quality = String(p.quality);
+    if (typeof p.format === "string" && p.format.trim()) body.format = p.format.trim();
+    if (typeof p.title === "string" && p.title.trim()) body.title = p.title.trim();
+    if (p.discord === true) body.discord = true;
+    if (p.maxSizeMb !== null && p.maxSizeMb !== undefined) body.maxSizeMb = Number(p.maxSizeMb);
+    else if (p.discord === true) body.maxSizeMb = MAX_SIZE_MB;
+    if (p.startTime !== null && p.startTime !== undefined) body.startTime = Number(p.startTime);
+    if (p.endTime !== null && p.endTime !== undefined) body.endTime = Number(p.endTime);
+    if (typeof p.cookiesFromBrowser === "string") body.cookiesFromBrowser = p.cookiesFromBrowser;
+    if (p.overwrite === true) body.overwrite = true;
+    if (p.lowResources === true) body.lowResources = true;
+    return body;
+  }
+
+  // Maps an HTTP error status + optional JSON error envelope to an extension error code.
+  function mapHttpErrorCode(status, body) {
+    const code = body && body.error && typeof body.error.code === "string" ? body.error.code.trim() : "";
+    if (code) return code;
+    if (status === 401 || status === 403) return "unauthorized";
+    if (status === 404) return "job_not_found";
+    if (status === 400) return "invalid_arguments";
+    if (status === 413) return "message_too_large";
+    if (status === 429) return "too_many_requests";
+    if (status === 503) return "tool_missing";
+    if (status === 504) return "timeout";
+    return "generic";
+  }
+
+  function isTerminalJobEvent(event) {
+    return !!(event && TERMINAL_JOB_EVENTS.has(event.type));
+  }
+
+  // Maps a daemon WebSocket JobEvent frame to the content-script host message contract.
+  function mapJobEvent(frame, clientId) {
+    if (!frame || typeof frame !== "object" || typeof frame.type !== "string") return null;
+    const id = String(clientId);
+    const jobId = typeof frame.jobId === "string" ? frame.jobId : undefined;
+    switch (frame.type) {
+      case "started":
+        return { type: "started", id, jobId, outputDirectory: String(frame.outputDirectory || "") };
+      case "phase":
+        return { type: "phase", id, jobId, stage: String(frame.stage || "") };
+      case "progress": {
+        const msg = { type: "progress", id, jobId, stage: String(frame.stage || ""), percent: Number(frame.percent) };
+        if (frame.pass !== undefined && frame.pass !== null) msg.pass = Number(frame.pass);
+        return msg;
+      }
+      case "encodingPlan":
+        return { type: "encodingPlan", id, jobId, durationSeconds: Number(frame.durationSeconds), videoKbps: Number(frame.videoKbps), audioKbps: Number(frame.audioKbps) };
+      case "log":
+        return { type: "log", id, jobId, level: String(frame.level || "info"), message: String(frame.message || "") };
+      case "completed":
+        return { type: "completed", id, jobId, path: String(frame.path || ""), bytes: Number(frame.bytes || 0) };
+      case "error":
+        return { type: "error", id, jobId, code: String(frame.code || "generic") };
+      default:
+        return null;
+    }
+  }
+
+  // Exponential backoff reconnection state for an active job WebSocket.
+  function createReconnectState(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    return {
+      attempt: 0,
+      baseDelayMs: Number(opts.baseDelayMs) > 0 ? Number(opts.baseDelayMs) : 500,
+      maxDelayMs: Number(opts.maxDelayMs) > 0 ? Number(opts.maxDelayMs) : 10000,
+      maxAttempts: Number(opts.maxAttempts) >= 0 ? Number(opts.maxAttempts) : 10,
+      stopped: false,
+      terminal: false,
+    };
+  }
+
+  function reconnectOnOpen(state) {
+    state.attempt = 0;
+  }
+
+  function reconnectOnTerminal(state) {
+    state.terminal = true;
+    state.stopped = true;
+  }
+
+  function reconnectOnStop(state) {
+    state.stopped = true;
+  }
+
+  function reconnectOnClose(state) {
+    if (!state || state.stopped || state.terminal) return { shouldReconnect: false, exhausted: false, delayMs: 0 };
+    if (state.attempt >= state.maxAttempts) {
+      state.stopped = true;
+      return { shouldReconnect: false, exhausted: true, delayMs: 0 };
+    }
+    const delayMs = Math.min(state.maxDelayMs, state.baseDelayMs * Math.pow(2, state.attempt));
+    state.attempt += 1;
+    return { shouldReconnect: true, exhausted: false, delayMs };
+  }
+
+  const api = {
+    timecode, parseTime, validateRange, parseMaxSize, buildDownloadRequest, qualityOptions, errorKey, INSTALL_URL,
+    DEFAULT_SETTINGS, normalizeSettings, isCalm, validateOutputDirectory, sameFolder, MAX_SIZE_MB, isVideoPage,
+    canonicalUrl, phaseLabel, overallPercent, progressView,
+    DEFAULT_BACKEND_URL, validateBackendUrl, buildHttpHeaders, buildWebSocketUrl, mapDownloadToJobBody,
+    mapHttpErrorCode, isTerminalJobEvent, mapJobEvent, createReconnectState, reconnectOnOpen, reconnectOnTerminal,
+    reconnectOnStop, reconnectOnClose,
+  };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.MDLib = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
