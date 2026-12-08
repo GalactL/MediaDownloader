@@ -5,10 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use mediadownloader_core::{
-    parse_arguments, Command, Event, ExitCode, Options, ToolLookupContext,
-    DEFAULT_DISCORD_MAX_SIZE_MB,
+    default_app_data_bin_dir, parse_arguments, Command, Event, ExitCode, Options,
+    ToolLookupContext, DEFAULT_DISCORD_MAX_SIZE_MB,
 };
 use mediadownloader_engine::{Engine, EventSink};
+use mediadownloader_installer::{
+    install as run_installer, uninstall as run_uninstaller, BrowserOpenStatus, InstallOptions,
+};
 use mediadownloader_server::{bind_server, resolve_and_load_token, ServerConfig, DEFAULT_PORT};
 
 const ENV_SERVER_PORT: &str = "MEDIADOWNLOADER_PORT";
@@ -226,14 +229,136 @@ fn parse_cli_arguments(raw_args: &[String]) -> Result<Options, String> {
     parse_arguments(&normalized)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallCliOptions {
+    xpi: Option<String>,
+    no_browser: bool,
+}
+
+fn parse_install_arguments(args: &[String]) -> Result<InstallCliOptions, String> {
+    let mut xpi = None;
+    let mut no_browser = false;
+    let mut index = 1;
+
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--no-browser" => {
+                no_browser = true;
+                index += 1;
+            }
+            "--xpi" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("Valeur manquante après --xpi".to_string());
+                };
+                if value.trim().is_empty() {
+                    return Err("Le chemin ou l'URL après --xpi ne peut pas être vide.".to_string());
+                }
+                xpi = Some(value.clone());
+                index += 2;
+            }
+            _ => return Err(format!("Option inconnue pour install : {arg}")),
+        }
+    }
+
+    Ok(InstallCliOptions { xpi, no_browser })
+}
+
+fn parse_uninstall_arguments(args: &[String]) -> Result<(), String> {
+    if args.len() > 1 {
+        return Err(format!("Option inconnue pour uninstall : {}", args[1]));
+    }
+    Ok(())
+}
+
+fn run_install(args: &[String]) -> ExitCode {
+    let cli_opts = match parse_install_arguments(args) {
+        Ok(opts) => opts,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "Erreur : {message}");
+            return ExitCode::BadArgs;
+        }
+    };
+
+    let options = match InstallOptions::from_current_env(cli_opts.xpi, cli_opts.no_browser) {
+        Ok(options) => options,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Erreur d'installation : {err}");
+            return ExitCode::Failure;
+        }
+    };
+
+    let report = match run_installer(&options, &mut |message| {
+        let _ = writeln!(io::stdout(), "{message}");
+    }) {
+        Ok(report) => report,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Échec de l'installation : {err}");
+            return ExitCode::Failure;
+        }
+    };
+
+    let _ = writeln!(
+        io::stdout(),
+        "Jeton local prêt : {}",
+        report.token_path.display()
+    );
+    let _ = writeln!(
+        io::stdout(),
+        "Démarrage automatique configuré : {}",
+        report.autostart_target
+    );
+    match report.browser_status {
+        BrowserOpenStatus::Opened { target } => {
+            let _ = writeln!(io::stdout(), "Extension Firefox ouverte : {target}");
+        }
+        BrowserOpenStatus::ManualFallback { note, .. } => {
+            let _ = writeln!(io::stdout(), "Note : {note}");
+        }
+        BrowserOpenStatus::SkippedNoBrowser | BrowserOpenStatus::SkippedNotFound => {}
+    }
+    let _ = writeln!(io::stdout(), "Installation de MediaDownloader terminée.");
+    ExitCode::Ok
+}
+
+fn run_uninstall(args: &[String]) -> ExitCode {
+    if let Err(message) = parse_uninstall_arguments(args) {
+        let _ = writeln!(io::stderr(), "Erreur : {message}");
+        return ExitCode::BadArgs;
+    }
+
+    match run_uninstaller() {
+        Ok(report) => {
+            if report.autostart_removed {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Démarrage automatique de MediaDownloader supprimé."
+                );
+            } else {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Aucune entrée de démarrage automatique à supprimer."
+                );
+            }
+            ExitCode::Ok
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Échec de la désinstallation : {err}");
+            ExitCode::Failure
+        }
+    }
+}
+
 fn build_tool_lookup_context() -> ToolLookupContext {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(PathBuf::from));
     let project_dir = env::current_dir().ok();
+    let app_data_bin_dir = default_app_data_bin_dir();
     ToolLookupContext {
         exe_dir,
         project_dir,
+        app_data_bin_dir,
     }
 }
 
@@ -256,6 +381,8 @@ Commandes :
   download <url>          Télécharge (et ré-encode si nécessaire) une vidéo
   update                  Met à jour yt-dlp
   serve                   Démarre le démon local HTTP/WebSocket sur 127.0.0.1
+  install                 Installe les dépendances, le jeton local et le démarrage automatique
+  uninstall               Supprime le démarrage automatique de MediaDownloader
   help                    Affiche cette aide
 
 Options principales :
@@ -276,6 +403,8 @@ Options principales :
   --ffprobe <chemin>      Chemin explicite vers ffprobe
   --port <port>           Port local pour serve (défaut : 48791 ou MEDIADOWNLOADER_PORT)
   --token-file <chemin>   Fichier du jeton d'authentification pour serve
+  --xpi <chemin|url>      Fichier .xpi ou URL AMO à ouvrir dans Firefox lors de install
+  --no-browser            N'ouvre pas Firefox lors de install
 ";
     let _ = io::stderr().write_all(help.as_bytes());
 }
@@ -311,12 +440,19 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut sink = StdoutEventSink::new();
 
-    if args
-        .first()
-        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("serve"))
-    {
-        let exit_code = run_serve(&args, &mut sink);
-        return std::process::ExitCode::from(exit_code);
+    if let Some(cmd) = args.first() {
+        if cmd.eq_ignore_ascii_case("serve") {
+            let exit_code = run_serve(&args, &mut sink);
+            return std::process::ExitCode::from(exit_code);
+        }
+        if cmd.eq_ignore_ascii_case("install") {
+            let exit_code = run_install(&args);
+            return std::process::ExitCode::from(exit_code);
+        }
+        if cmd.eq_ignore_ascii_case("uninstall") {
+            let exit_code = run_uninstall(&args);
+            return std::process::ExitCode::from(exit_code);
+        }
     }
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -410,5 +546,28 @@ mod tests {
         assert!(parse_serve_arguments(&s(&["serve", "--port", "0"]), None).is_err());
         assert!(parse_serve_arguments(&s(&["serve", "--port", "abc"]), None).is_err());
         assert!(parse_serve_arguments(&s(&["serve", "--unknown", "1"]), None).is_err());
+    }
+
+    #[test]
+    fn install_and_uninstall_arguments_parse_correctly() {
+        let default_install = parse_install_arguments(&s(&["install"])).unwrap();
+        assert_eq!(default_install.xpi, None);
+        assert!(!default_install.no_browser);
+
+        let full_install = parse_install_arguments(&s(&[
+            "install",
+            "--xpi",
+            "./mediadownloader.xpi",
+            "--no-browser",
+        ]))
+        .unwrap();
+        assert_eq!(full_install.xpi.as_deref(), Some("./mediadownloader.xpi"));
+        assert!(full_install.no_browser);
+
+        assert!(parse_install_arguments(&s(&["install", "--xpi"])).is_err());
+        assert!(parse_install_arguments(&s(&["install", "--unknown"])).is_err());
+
+        assert!(parse_uninstall_arguments(&s(&["uninstall"])).is_ok());
+        assert!(parse_uninstall_arguments(&s(&["uninstall", "--extra"])).is_err());
     }
 }

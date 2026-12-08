@@ -1,0 +1,14 @@
+[package]
+name = "mediadownloader-installer"
+version.workspace = true
+edition.workspace = true
+description = "Bootstrap installer for MediaDownloader dependencies, token, autostart, and Firefox extension"
+
+[dependencies]
+lzma-rs = "0.3"
+mediadownloader-core = { path = "../core" }
+mediadownloader-server = { path = "../server" }
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

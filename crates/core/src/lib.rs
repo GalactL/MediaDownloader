@@ -21,7 +21,10 @@ pub use temp_files::{
     cleanup_orphaned_temp_dirs, format_temp_dir_name, is_process_running, try_parse_temp_dir_name,
     TempCleanupResult, TEMP_DIR_PREFIX,
 };
-pub use tools::{find_tool, resolve_tool, ToolKind, ToolLookupContext, ENV_FFMPEG, ENV_YTDLP};
+pub use tools::{
+    default_app_data_bin_dir, find_tool, resolve_tool, ToolKind, ToolLookupContext, ENV_FFMPEG,
+    ENV_YTDLP,
+};
 pub use validation::{
     build_download_section, build_format_selector, ensure_output_directory, is_resolution,
     is_supported_browser, is_supported_url, is_youtube_url, parse_arguments, parse_ffmpeg_duration,

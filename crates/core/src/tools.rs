@@ -48,15 +48,59 @@ impl ToolKind {
     }
 }
 
+/// Returns the default per-user app-data `bin` directory for managed tools:
+/// - Windows: `%LOCALAPPDATA%\MediaDownloader\bin`
+/// - Unix: `$XDG_DATA_HOME/mediadownloader/bin` or `$HOME/.local/share/mediadownloader/bin`
+#[must_use]
+pub fn default_app_data_bin_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(local_app_data)
+                    .join("MediaDownloader")
+                    .join("bin"),
+            );
+        }
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(|profile| {
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("MediaDownloader")
+                    .join("bin")
+            })
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("mediadownloader").join("bin"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("mediadownloader")
+                    .join("bin")
+            })
+    }
+}
+
 /// Configuration for resolving external tool paths according to the standard lookup order:
 /// 1. Explicit CLI path (`--yt-dlp` / `--ffmpeg`)
 /// 2. Environment variable (`MEDIADOWNLOADER_YTDLP` / `MEDIADOWNLOADER_FFMPEG`)
 /// 3. `tools/bin` next to project root or executable (and exe directory itself)
-/// 4. `PATH`
+/// 4. Per-user app-data `bin/` directory (`%LOCALAPPDATA%\MediaDownloader\bin` or `~/.local/share/mediadownloader/bin`)
+/// 5. `PATH`
 #[derive(Debug, Default, Clone)]
 pub struct ToolLookupContext {
     pub exe_dir: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
+    pub app_data_bin_dir: Option<PathBuf>,
 }
 
 impl ToolLookupContext {
@@ -70,6 +114,9 @@ impl ToolLookupContext {
         if let Some(exe_dir) = &self.exe_dir {
             dirs.push(exe_dir.join("tools").join("bin"));
             dirs.push(exe_dir.clone());
+        }
+        if let Some(app_data_bin_dir) = &self.app_data_bin_dir {
+            dirs.push(app_data_bin_dir.clone());
         }
         dirs
     }
@@ -181,9 +228,16 @@ mod tests {
         let explicit_dir = root.join("explicit");
         let env_dir = root.join("env");
         let project_tools = root.join("project").join("tools").join("bin");
+        let app_data_bin = root.join("appdata").join("bin");
         let path_dir = root.join("path");
 
-        for dir in [&explicit_dir, &env_dir, &project_tools, &path_dir] {
+        for dir in [
+            &explicit_dir,
+            &env_dir,
+            &project_tools,
+            &app_data_bin,
+            &path_dir,
+        ] {
             fs::create_dir_all(dir).unwrap();
         }
 
@@ -191,15 +245,23 @@ mod tests {
         let explicit_bin = explicit_dir.join(bin_name);
         let env_bin = env_dir.join(bin_name);
         let project_bin = project_tools.join(bin_name);
+        let app_data_bin_file = app_data_bin.join(bin_name);
         let path_bin = path_dir.join(bin_name);
 
-        for file in [&explicit_bin, &env_bin, &project_bin, &path_bin] {
+        for file in [
+            &explicit_bin,
+            &env_bin,
+            &project_bin,
+            &app_data_bin_file,
+            &path_bin,
+        ] {
             fs::write(file, b"stub").unwrap();
         }
 
         let ctx = ToolLookupContext {
             project_dir: Some(root.join("project")),
             exe_dir: None,
+            app_data_bin_dir: Some(app_data_bin.clone()),
         };
         let local_dirs = ctx.local_search_dirs();
         let path_env = std::env::join_paths([&path_dir]).unwrap();
@@ -216,7 +278,7 @@ mod tests {
             Some(explicit_bin)
         );
 
-        // 2. Env var wins over tools/bin and PATH
+        // 2. Env var wins over tools/bin, app-data bin and PATH
         assert_eq!(
             resolve_tool(
                 None,
@@ -228,7 +290,7 @@ mod tests {
             Some(env_bin)
         );
 
-        // 3. tools/bin wins over PATH
+        // 3. tools/bin wins over app-data bin and PATH
         assert_eq!(
             resolve_tool(
                 None,
@@ -240,7 +302,24 @@ mod tests {
             Some(project_bin)
         );
 
-        // 4. Falls back to PATH when local dirs are empty
+        // 4. app-data bin wins over PATH when tools/bin does not contain the binary
+        let app_data_only_ctx = ToolLookupContext {
+            project_dir: None,
+            exe_dir: None,
+            app_data_bin_dir: Some(app_data_bin),
+        };
+        assert_eq!(
+            resolve_tool(
+                None,
+                None,
+                ToolKind::YtDlp.executable_names(),
+                &app_data_only_ctx.local_search_dirs(),
+                Some(path_env.as_os_str()),
+            ),
+            Some(app_data_bin_file)
+        );
+
+        // 5. Falls back to PATH when local dirs are empty
         assert_eq!(
             resolve_tool(
                 None,
