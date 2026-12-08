@@ -1,0 +1,9 @@
+[package]
+name = "mediadownloader-core"
+version.workspace = true
+edition.workspace = true
+description = "Core domain logic for MediaDownloader"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -13,6 +13,9 @@ tools/bin/
 *.part
 *.ytdl
 
+# Rust
+target/
+
 # Sorties C++ et CMake
 CMakeFiles/
 CMakeCache.txt

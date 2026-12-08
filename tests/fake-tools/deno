@@ -1,3 +1,0 @@
-#!/bin/sh
-# Placeholder JavaScript runtime so doctor/probe/download are deterministic.
-exit 0
