@@ -23,8 +23,7 @@ pub use temp_files::{
 };
 pub use tools::{find_tool, resolve_tool, ToolKind, ToolLookupContext, ENV_FFMPEG, ENV_YTDLP};
 pub use validation::{
-    build_download_section, build_format_selector, build_native_manifest, ensure_output_directory,
-    is_native_host_launch, is_resolution, is_supported_browser, is_supported_url, is_youtube_url,
-    native_manifest_path, parse_arguments, parse_ffmpeg_duration, summarize_download_failure,
-    validate_time_range, Command, HostPlatform, Options, TimeRange,
+    build_download_section, build_format_selector, ensure_output_directory, is_resolution,
+    is_supported_browser, is_supported_url, is_youtube_url, parse_arguments, parse_ffmpeg_duration,
+    summarize_download_failure, validate_time_range, Command, Options, TimeRange,
 };

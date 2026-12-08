@@ -16,18 +16,7 @@ pub enum Command {
     Doctor,
     Probe,
     Download,
-    Host,
-    InstallHost,
     Update,
-    UninstallHost,
-}
-
-/// Target platform used for native messaging host manifest placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostPlatform {
-    Windows,
-    MacOS,
-    Linux,
 }
 
 /// Validated clip time range (`0.0 <= start_seconds < end_seconds`).
@@ -101,11 +90,51 @@ impl Options {
     }
 }
 
-/// Returns `true` if `value` starts with `http://` or `https://` (case-insensitive).
+fn split_http_authority(value: &str) -> Option<&str> {
+    let rest = if value
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &value[8..]
+    } else if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &value[7..]
+    } else {
+        return None;
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    Some(authority)
+}
+
+fn is_valid_ascii_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// Returns `true` if `value` is an `http://` or `https://` URL (case-insensitive)
+/// with a non-empty authority free of backslashes, whitespace, and control characters.
 #[must_use]
 pub fn is_supported_url(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    split_http_authority(value).is_some()
 }
 
 /// Returns `true` if `value` is an `http(s)` URL pointing to a valid YouTube host.
@@ -113,36 +142,37 @@ pub fn is_supported_url(value: &str) -> bool {
 /// Accepts `youtube.com`, `youtu.be`, `youtube-nocookie.com` and their subdomains
 /// (e.g., `www.youtube.com`, `m.youtube.com`, `music.youtube.com`, `www.youtu.be`,
 /// `www.youtube-nocookie.com`) and rejects look-alike hosts (e.g. `notyoutube.com`,
-/// `youtube.com.evil.com`).
+/// `youtube.com.evil.com`) as well as malformed or smuggled authorities.
 #[must_use]
 pub fn is_youtube_url(value: &str) -> bool {
-    if !is_supported_url(value) {
-        return false;
-    }
-
-    let lower = value.to_ascii_lowercase();
-    let Some(scheme_idx) = lower.find("://") else {
+    let Some(authority) = split_http_authority(value) else {
         return false;
     };
-    let rest = &lower[scheme_idx + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let mut authority = &rest[..authority_end];
 
-    if let Some(at_idx) = authority.rfind('@') {
-        authority = &authority[at_idx + 1..];
-    }
-    if let Some(colon_idx) = authority.find(':') {
-        authority = &authority[..colon_idx];
-    }
-    if authority.is_empty() {
+    let host_and_port = match authority.rfind('@') {
+        Some(at_idx) => &authority[at_idx + 1..],
+        None => authority,
+    };
+    let host_raw = match host_and_port.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => host_and_port,
+    };
+
+    let host = host_raw.to_ascii_lowercase();
+    if !is_valid_ascii_hostname(&host) {
         return false;
     }
 
     YOUTUBE_DOMAINS.iter().any(|domain| {
-        authority == *domain
-            || (authority.len() > domain.len()
-                && authority.ends_with(domain)
-                && authority.as_bytes()[authority.len() - domain.len() - 1] == b'.')
+        host == *domain
+            || (host.len() > domain.len()
+                && host.ends_with(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
     })
 }
 
@@ -197,62 +227,6 @@ pub fn is_resolution(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Detects when Firefox launches the executable directly as a native messaging host.
-#[must_use]
-pub fn is_native_host_launch(arguments: &[String]) -> bool {
-    let Some(first_raw) = arguments.first() else {
-        return false;
-    };
-    let first = first_raw.to_ascii_lowercase();
-    if first.is_empty() || first.starts_with('-') || first.contains([' ', '\t']) {
-        return false;
-    }
-    if first.len() > 5 && first.ends_with(".json") {
-        return true;
-    }
-    if let Some(at) = first.find('@') {
-        if at > 0 && at + 1 < first.len() {
-            return true;
-        }
-    }
-    first.len() > 2 && first.starts_with('{') && first.ends_with('}')
-}
-
-/// Builds the Firefox native messaging host JSON manifest.
-#[must_use]
-pub fn build_native_manifest(exe_path: &str, extension_id: &str) -> String {
-    let manifest = serde_json::json!({
-        "name": "media_downloader",
-        "description": "MediaDownloader : télécharge et convertit des vidéos avec yt-dlp et FFmpeg.",
-        "path": exe_path,
-        "type": "stdio",
-        "allowed_extensions": [extension_id],
-    });
-    let mut rendered = serde_json::to_string_pretty(&manifest).expect("manifest serialization");
-    rendered.push('\n');
-    rendered
-}
-
-/// Computes the Firefox native messaging host manifest path for the given platform.
-#[must_use]
-pub fn native_manifest_path(platform: HostPlatform, home: &Path, exe_directory: &Path) -> PathBuf {
-    match platform {
-        HostPlatform::Windows => exe_directory
-            .join("native-host")
-            .join("media_downloader.json"),
-        HostPlatform::MacOS => home
-            .join("Library")
-            .join("Application Support")
-            .join("Mozilla")
-            .join("NativeMessagingHosts")
-            .join("media_downloader.json"),
-        HostPlatform::Linux => home
-            .join(".mozilla")
-            .join("native-messaging-hosts")
-            .join("media_downloader.json"),
-    }
-}
-
 fn parse_positive_f64(value: &str) -> Option<f64> {
     let parsed = value.parse::<f64>().ok()?;
     if parsed.is_finite() && parsed > 0.0 {
@@ -288,36 +262,12 @@ pub fn parse_arguments(arguments: &[String]) -> Result<Options, String> {
         "doctor" => result.command = Command::Doctor,
         "probe" => result.command = Command::Probe,
         "download" => result.command = Command::Download,
-        "install-host" => {
-            if let Some(extra) = arguments.get(1) {
-                return Err(format!("install-host n'accepte aucun argument : {extra}"));
-            }
-            return Ok(Options {
-                command: Command::InstallHost,
-                ..Options::default()
-            });
-        }
-        "uninstall-host" => {
-            if let Some(extra) = arguments.get(1) {
-                return Err(format!("uninstall-host n'accepte aucun argument : {extra}"));
-            }
-            return Ok(Options {
-                command: Command::UninstallHost,
-                ..Options::default()
-            });
-        }
         "update" => {
             if let Some(extra) = arguments.get(1) {
                 return Err(format!("update n'accepte aucun argument : {extra}"));
             }
             return Ok(Options {
                 command: Command::Update,
-                ..Options::default()
-            });
-        }
-        "host" => {
-            return Ok(Options {
-                command: Command::Host,
                 ..Options::default()
             });
         }
@@ -557,6 +507,13 @@ mod tests {
         assert!(!is_supported_url("file:///C:/secret.mp4"));
         assert!(!is_supported_url("javascript:alert(1)"));
         assert!(!is_supported_url("ftp://example.test/video"));
+        assert!(!is_supported_url("https://"));
+        assert!(!is_supported_url(
+            "https://evil.com\\@youtube.com/watch?v=1"
+        ));
+        assert!(!is_supported_url("https://youtube.com /watch?v=1"));
+        assert!(!is_supported_url("https://youtube.com\t/watch?v=1"));
+        assert!(!is_supported_url("https://youtube.com\x00/watch?v=1"));
 
         for valid in [
             "https://youtube.com/watch?v=test",
@@ -579,6 +536,14 @@ mod tests {
             "https://youtu.be.evil.com/test",
             "file://youtube.com/watch?v=test",
             "youtube.com/watch?v=test",
+            "https://evil.com\\@youtube.com/watch?v=1",
+            "https://evil.com\\.youtube.com/watch?v=1",
+            "https://.youtube.com/watch?v=1",
+            "https://www..youtube.com/watch?v=1",
+            "https://-www.youtube.com/watch?v=1",
+            "https://www-.youtube.com/watch?v=1",
+            "https://youtube.com:abc/watch?v=1",
+            "https://youtube.com\n/watch?v=1",
         ] {
             assert!(
                 !is_youtube_url(invalid),
@@ -704,16 +669,6 @@ mod tests {
         }
 
         assert_eq!(
-            parse_arguments(&args(&["install-host"])).unwrap().command,
-            Command::InstallHost
-        );
-        assert!(parse_arguments(&args(&["install-host", "--x"])).is_err());
-        assert_eq!(
-            parse_arguments(&args(&["uninstall-host"])).unwrap().command,
-            Command::UninstallHost
-        );
-        assert!(parse_arguments(&args(&["uninstall-host", "--x"])).is_err());
-        assert_eq!(
             parse_arguments(&args(&["update"])).unwrap().command,
             Command::Update
         );
@@ -743,60 +698,6 @@ mod tests {
                 "WARNING: n challenge solving failed\nERROR: The page needs to be reloaded"
             ),
             "Le challenge JavaScript de YouTube n'a pas pu être résolu. Vérifiez qu'un runtime Node ou Deno récent est disponible."
-        );
-    }
-
-    #[test]
-    fn detects_native_host_launch_and_builds_manifest() {
-        assert!(is_native_host_launch(&args(&[
-            r"C:\x\media_downloader.json",
-            "mediadownloader@localhost"
-        ])));
-        assert!(is_native_host_launch(&args(&[
-            "/home/u/.mozilla/native-messaging-hosts/media_downloader.json"
-        ])));
-        assert!(is_native_host_launch(&args(&["mediadownloader@localhost"])));
-        assert!(is_native_host_launch(&args(&[
-            "{12345678-1234-1234-1234-123456789abc}"
-        ])));
-        assert!(!is_native_host_launch(&[]));
-        assert!(!is_native_host_launch(&args(&[
-            "download",
-            "--url",
-            "https://example.test/a@b.json"
-        ])));
-        assert!(!is_native_host_launch(&args(&["host"])));
-        assert!(!is_native_host_launch(&args(&["doctor"])));
-        assert!(!is_native_host_launch(&args(&["--help"])));
-
-        let manifest = build_native_manifest(
-            r"C:\Program Files\MD\MediaDownloader.Cli.exe",
-            "mediadownloader@localhost",
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        assert_eq!(parsed["name"], "media_downloader");
-        assert_eq!(
-            parsed["path"],
-            r"C:\Program Files\MD\MediaDownloader.Cli.exe"
-        );
-        assert_eq!(parsed["type"], "stdio");
-        assert_eq!(parsed["allowed_extensions"][0], "mediadownloader@localhost");
-
-        let home = Path::new("/home/u");
-        let exe_dir = Path::new("/opt/md");
-        assert_eq!(
-            native_manifest_path(HostPlatform::Linux, home, exe_dir),
-            home.join(".mozilla/native-messaging-hosts/media_downloader.json")
-        );
-        assert_eq!(
-            native_manifest_path(HostPlatform::MacOS, home, exe_dir),
-            home.join(
-                "Library/Application Support/Mozilla/NativeMessagingHosts/media_downloader.json"
-            )
-        );
-        assert_eq!(
-            native_manifest_path(HostPlatform::Windows, home, exe_dir),
-            exe_dir.join("native-host/media_downloader.json")
         );
     }
 
