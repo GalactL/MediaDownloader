@@ -9,6 +9,130 @@ use mediadownloader_core::{
     DEFAULT_DISCORD_MAX_SIZE_MB,
 };
 use mediadownloader_engine::{Engine, EventSink};
+use mediadownloader_server::{bind_server, resolve_and_load_token, ServerConfig, DEFAULT_PORT};
+
+const ENV_SERVER_PORT: &str = "MEDIADOWNLOADER_PORT";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServeOptions {
+    port: u16,
+    token_file: Option<PathBuf>,
+}
+
+fn parse_serve_arguments(args: &[String], env_port: Option<&str>) -> Result<ServeOptions, String> {
+    let mut port = match env_port.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(raw) => raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| {
+            format!("La variable {ENV_SERVER_PORT} doit être un numéro de port valide (1-65535).")
+        })?,
+        None => DEFAULT_PORT,
+    };
+    let mut token_file = None;
+
+    let mut index = 1;
+    while index < args.len() {
+        let name = &args[index];
+        if index + 1 >= args.len() {
+            return Err(format!("Valeur manquante après {name}"));
+        }
+        let value = &args[index + 1];
+        index += 2;
+
+        match name.as_str() {
+            "--port" => {
+                port = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| {
+                        "L'option --port doit être un numéro de port valide (1-65535).".to_string()
+                    })?;
+            }
+            "--token-file" => {
+                if value.trim().is_empty() {
+                    return Err("Le chemin du fichier de jeton ne peut pas être vide.".to_string());
+                }
+                token_file = Some(PathBuf::from(value));
+            }
+            _ => return Err(format!("Option inconnue pour serve : {name}")),
+        }
+    }
+
+    Ok(ServeOptions { port, token_file })
+}
+
+fn run_serve(args: &[String], sink: &mut dyn EventSink) -> ExitCode {
+    let env_port = env::var(ENV_SERVER_PORT).ok();
+    let serve_opts = match parse_serve_arguments(args, env_port.as_deref()) {
+        Ok(opts) => opts,
+        Err(message) => {
+            sink.emit(Event::Error {
+                code: ExitCode::BadArgs.code().to_string(),
+                message,
+            });
+            return ExitCode::BadArgs;
+        }
+    };
+
+    let resolved = match resolve_and_load_token(serve_opts.token_file) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            sink.emit(Event::Error {
+                code: ExitCode::Failure.code().to_string(),
+                message: format!("Impossible d'initialiser le jeton local : {err}"),
+            });
+            return ExitCode::Failure;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            sink.emit(Event::Error {
+                code: ExitCode::Failure.code().to_string(),
+                message: format!("Impossible de démarrer le moteur asynchrone : {err}"),
+            });
+            return ExitCode::Failure;
+        }
+    };
+
+    let engine = Arc::new(Engine::new(build_tool_lookup_context()));
+    let config = ServerConfig::new(serve_opts.port, resolved.token);
+    let token_path = resolved.path;
+
+    runtime.block_on(async move {
+        let bound = match bind_server(config, engine).await {
+            Ok(bound) => bound,
+            Err(err) => {
+                sink.emit(Event::Error {
+                    code: ExitCode::Failure.code().to_string(),
+                    message: format!("Impossible d'ouvrir le serveur local sur 127.0.0.1 : {err}"),
+                });
+                return ExitCode::Failure;
+            }
+        };
+
+        let addr = bound.local_addr();
+        let _ = writeln!(
+            io::stderr(),
+            "Démon MediaDownloader en écoute sur http://{addr} (jeton : {})",
+            token_path.display()
+        );
+
+        match bound.serve().await {
+            Ok(()) => ExitCode::Ok,
+            Err(err) => {
+                sink.emit(Event::Error {
+                    code: ExitCode::Failure.code().to_string(),
+                    message: format!("Erreur du démon HTTP/WebSocket : {err}"),
+                });
+                ExitCode::Failure
+            }
+        }
+    })
+}
 
 /// Emits each protocol [`Event`] as a single JSON line on `stdout` and flushes immediately.
 struct StdoutEventSink {
@@ -131,6 +255,7 @@ Commandes :
   probe <url>             Récupère les métadonnées d'une vidéo
   download <url>          Télécharge (et ré-encode si nécessaire) une vidéo
   update                  Met à jour yt-dlp
+  serve                   Démarre le démon local HTTP/WebSocket sur 127.0.0.1
   help                    Affiche cette aide
 
 Options principales :
@@ -149,6 +274,8 @@ Options principales :
   --yt-dlp <chemin>       Chemin explicite vers yt-dlp
   --ffmpeg <chemin>       Chemin explicite vers ffmpeg
   --ffprobe <chemin>      Chemin explicite vers ffprobe
+  --port <port>           Port local pour serve (défaut : 48791 ou MEDIADOWNLOADER_PORT)
+  --token-file <chemin>   Fichier du jeton d'authentification pour serve
 ";
     let _ = io::stderr().write_all(help.as_bytes());
 }
@@ -182,10 +309,19 @@ fn run(raw_args: &[String], sink: &mut dyn EventSink, cancel: &Arc<AtomicBool>) 
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let mut sink = StdoutEventSink::new();
+
+    if args
+        .first()
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("serve"))
+    {
+        let exit_code = run_serve(&args, &mut sink);
+        return std::process::ExitCode::from(exit_code);
+    }
+
     let cancel = Arc::new(AtomicBool::new(false));
     install_cancel_handler(Arc::clone(&cancel));
 
-    let mut sink = StdoutEventSink::new();
     let exit_code = run(&args, &mut sink, &cancel);
     std::process::ExitCode::from(exit_code)
 }
@@ -252,5 +388,27 @@ mod tests {
         assert_eq!(code, ExitCode::BadArgs);
         assert_eq!(code.code(), 2);
         assert!(matches!(events.first(), Some(Event::Error { .. })));
+    }
+
+    #[test]
+    fn serve_arguments_parse_port_env_and_token_file() {
+        let default_opts = parse_serve_arguments(&s(&["serve"]), None).unwrap();
+        assert_eq!(default_opts.port, DEFAULT_PORT);
+        assert_eq!(default_opts.token_file, None);
+
+        let env_opts = parse_serve_arguments(&s(&["serve"]), Some("49000")).unwrap();
+        assert_eq!(env_opts.port, 49000);
+
+        let cli_opts = parse_serve_arguments(
+            &s(&["serve", "--port", "50123", "--token-file", "/tmp/tok"]),
+            Some("49000"),
+        )
+        .unwrap();
+        assert_eq!(cli_opts.port, 50123);
+        assert_eq!(cli_opts.token_file, Some(PathBuf::from("/tmp/tok")));
+
+        assert!(parse_serve_arguments(&s(&["serve", "--port", "0"]), None).is_err());
+        assert!(parse_serve_arguments(&s(&["serve", "--port", "abc"]), None).is_err());
+        assert!(parse_serve_arguments(&s(&["serve", "--unknown", "1"]), None).is_err());
     }
 }
